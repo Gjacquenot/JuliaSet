@@ -1,203 +1,259 @@
 #!/usr/bin/env python3
-#
-# This script creates ...
-#
-# Requires a Python interpreter with numpy and matplotlib
-#
-# Requires imagemagick to access convert when creating gif
-# Requires ffmpeg to create mp4 video
-#
-# Examples
-# python JuliaSet.py --help
-# python JuliaSet.py -i -s 501 -x 1.25 -k 0.285+0.01j
-# python JuliaSet.py -i -s 501 -x 1.25 -k 0.285+0.01j 0.285+0.02j -n 50
-#
-# https://trac.ffmpeg.org/wiki/Slideshow
-# cat *.png | ffmpeg -f image2pipe -i - output.mp4
+"""Create images or animations of Julia set fractals.
+
+Requires numpy and matplotlib.
+Creating a GIF requires ImageMagick (``magick`` or ``convert``).
+Creating an MP4 video requires ffmpeg.
+
+Examples::
+
+    python JuliaSet.py --help
+    python JuliaSet.py -s 501 -x 1.25 -k 0.285+0.01j
+    python JuliaSet.py -s 501 -x 1.25 -k 0.285+0.01j 0.285+0.02j -n 50 -o animation.mp4
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+from os import cpu_count
+from pathlib import Path
+from textwrap import dedent
 
 import numpy as np
+import numpy.typing as npt
 
-def julia_set(**kwargs):
-    # Specify image width and height
-    w = kwargs.get('w', 401)
-    h = kwargs.get('h', 401)
-    c = kwargs.get('c', complex(0.0, 0.65))
-    level = kwargs.get('level', 255)
-    # Specify real and imaginary range of image
-    re_min = kwargs.get('re_min', -2.0)
-    re_max = kwargs.get('re_max', +2.0)
-    im_min = kwargs.get('im_min', -2.0)
-    im_max = kwargs.get('im_max', +2.0)
+DEFAULT_C = complex(0.285, 0.01)
+DEFAULT_COLORMAP = "autumn"
+DEFAULT_PATTERN = "abcde"
+PATTERN_DESCRIPTION = {
+    "a": "Real part of Z",
+    "b": "Norm of Z",
+    "c": "Imaginary part of Z",
+    "d": "Convergence level",
+    "e": "Ponderation between norm and convergence level",
+}
 
-    # Generate evenly spaced values over real and imaginary ranges
+FloatArray = npt.NDArray[np.float64]
+
+
+def julia_set(
+    w: int = 401,
+    h: int = 401,
+    c: complex = complex(0.0, 0.65),
+    level: int = 255,
+    re_min: float = -2.0,
+    re_max: float = 2.0,
+    im_min: float = -2.0,
+    im_max: float = 2.0,
+    max_abs: float = 6.0,
+) -> tuple[npt.NDArray[np.complex128], npt.NDArray[np.uint8]]:
+    """Iterate ``z -> z**2 + c`` on a ``w x h`` grid.
+
+    Returns the final values of ``z`` and a convergence level per point.
+    The level starts at ``level`` and decreases by 5 (modulo 256) at each
+    iteration where ``|z| < max_abs``; the wrap-around produces the colour
+    bands visible in the images.
+    """
     real_range = np.linspace(re_min, re_max, w)
     imag_range = np.linspace(im_min, im_max, h)
-    Y, X = np.meshgrid(imag_range, real_range)
-    Z = X + 1j * Y
-    Z_level = level * np.ones(Z.shape, dtype=np.uint8)
-    max_abs = 6
+    y, x = np.meshgrid(imag_range, real_range)
+    z = x + 1j * y
+    count = np.zeros(z.shape, dtype=np.int64)
     for _ in range(level):
-        norm = np.abs(Z)
-        bb = norm < max_abs
-        Z[bb] = Z[bb] * Z[bb] + c
-        Z_level[bb] -= 5
-        Z_level[Z_level < 0] = 0
-    return Z, Z_level
+        bounded = np.abs(z) < max_abs
+        z[bounded] = z[bounded] * z[bounded] + c
+        count[bounded] += 1
+    z_level = np.mod(level - 5 * count, 256).astype(np.uint8)
+    return z, z_level
 
 
-def list_of_colormaps():
-    # http://matplotlib.org/examples/color/colormaps_reference.html
+def list_of_colormaps() -> list[str]:
+    """Return the matplotlib colormap names, without the reversed ``_r`` ones."""
+    import matplotlib as mpl
+
+    return sorted(m for m in mpl.colormaps if not m.endswith("_r"))
+
+
+def _normalize(a: FloatArray) -> FloatArray:
+    span = np.ptp(a)
+    return (a - np.min(a)) / span if span else np.zeros_like(a)
+
+
+def make_image(
+    data: FloatArray,
+    outputname: str | Path | None = "res.png",
+    xmin: float = 0.0,
+    ymin: float = 0.0,
+    xmax: float = 1.0,
+    ymax: float = 1.0,
+    dpi: int = 40,
+    colormap: str = "hot",
+) -> None:
+    """Render ``data`` with ``contourf``, saved to ``outputname`` or shown on screen.
+
+    With ``colormap="all"``, one image is created per available colormap.
+    """
     import matplotlib.pyplot as plt
-    # Get a list of the colormaps in matplotlib.  Ignore the ones that end with
-    # '_r' because these are simply reversed versions of ones that don't end
-    # with '_r'
-    return sorted(m for m in plt.cm.datad if not m.endswith("_r"))
 
-
-def make_image(data, outputname='res.png', **kwargs):
-    import matplotlib.pyplot as plt
-    import os
-    if outputname:
-        dOutputName = os.path.dirname(outputname)
-        if dOutputName and not os.path.exists(dOutputName):
-            os.makedirs(dOutputName)
-    xmin = kwargs.get('xmin', 0.0)
-    ymin = kwargs.get('ymin', 0.0)
-    xmax = kwargs.get('xmax', 1.0)
-    ymax = kwargs.get('ymax', 1.0)
-    dpi = kwargs.get('dpi', 40)
-    colormap = kwargs.get('colormap', 'hot')
-    if colormap == 'all':
-        for c in list_of_colormaps():
-            fig = plt.figure()
-            fig.set_size_inches(1 * (xmax - xmin), 1 * (ymax - ymin))
-            ax = plt.Axes(fig, [0, 0, 1, 1])
-            ax.set_axis_off()
-            fig.add_axes(ax)
-            plt.set_cmap(c)
-            ax.contourf(data, aspect='normal')
-            # ax.contourf(data)
-            if outputname:
-                name = os.path.splitext(outputname)[0] + '_' + c
-                ext = os.path.splitext(outputname)[1]
-                plt.savefig(name + ext, dpi=dpi)
-                plt.close()
-            else:
-                plt.savefig(c + '.png', dpi=dpi)
-                plt.close()
-    else:
-        fig = plt.figure()
-        fig.set_size_inches(1 * (xmax - xmin), 1 * (ymax - ymin))
-        ax = plt.Axes(fig, [0, 0, 1, 1])
+    def render(cmap: str, path: Path | None) -> None:
+        fig = plt.figure(figsize=(xmax - xmin, ymax - ymin))
+        ax = fig.add_axes((0, 0, 1, 1))
         ax.set_axis_off()
-        fig.add_axes(ax)
-        plt.set_cmap(colormap)
-        ax.contourf(data, aspect='normal')
-        # ax.contourf(data)
-        if outputname:
-            plt.savefig(outputname, dpi=dpi)
-            plt.close()
-        else:
+        ax.contourf(data, cmap=cmap)
+        if path is None:
             plt.show()
+        else:
+            fig.savefig(path, dpi=dpi)
+        plt.close(fig)
+
+    path = Path(outputname) if outputname else None
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if colormap == "all":
+        for cmap in list_of_colormaps():
+            target = path.with_name(f"{path.stem}_{cmap}{path.suffix}") if path else Path(f"{cmap}.png")
+            render(cmap, target)
+    else:
+        render(colormap, path)
 
 
-def get_filename(colormap, c, suffix=''):
-    return colormap + '/res_{0:06d}_{1:06d}{2}.png'.format(int(100000 * c.real), int(100000 * c.imag), suffix)
+def get_filename(colormap: str, c: complex, suffix: str = "") -> str:
+    return f"{colormap}/res_{int(100000 * c.real):06d}_{int(100000 * c.imag):06d}{suffix}.png"
 
 
-def get_filenames(colormap, cn, suffix=''):
+def get_filenames(colormap: str, cn: Sequence[complex], suffix: str = "") -> list[str]:
     return [get_filename(colormap, c, suffix) for c in cn]
 
 
-def create_one_julias_set(c=complex(0.0, 0.65), colormap='magma', outputname=None, **kwargs):
-    s = kwargs.get('s', 401)
-    x = kwargs.get('x', 2.0)
-    w = kwargs.get('w', 0.75)  # define ponderation between level and norm
-    pattern = kwargs.get('pattern', 'abcde')  #
-    Z, Z_level = julia_set(w=s, h=s, c=c, re_min=-x, re_max=+x, im_min=-x, im_max=+x, **kwargs)
-    Z /= np.max(np.abs(Z))
-    Z_abs = np.abs(Z)
-    Z_level = Z_level.astype(float)
-    Z_level = (Z_level - np.min(Z_level)) / (np.max(Z_level) - np.min(Z_level))
-    Z_weighted = 0.5 / (w + 1.0) * (Z_level + w * Z_abs)
-    Z_weighted = (Z_weighted - np.min(Z_weighted)) / (np.max(Z_weighted) - np.min(Z_weighted))
-    dictPattern = {'a': np.real(Z), 'b': Z_abs, 'c': np.imag(Z), 'd': Z_level, 'e': Z_weighted}
-    ZZZ = np.concatenate([dictPattern[p] for p in pattern], axis=1)
-    make_image(ZZZ, outputname=outputname, xmax=len(pattern), colormap=colormap, dpi=s)
+def compute_pattern(
+    c: complex = complex(0.0, 0.65),
+    s: int = 401,
+    x: float = 2.0,
+    w: float = 0.75,
+    pattern: str = DEFAULT_PATTERN,
+) -> FloatArray:
+    """Compute the side-by-side pictures selected by ``pattern``.
+
+    ``w`` weights the norm against the convergence level for picture ``e``.
+    """
+    unknown = set(pattern) - set(PATTERN_DESCRIPTION)
+    if not pattern or unknown:
+        raise ValueError(f"Invalid pattern {pattern!r}: use letters among {''.join(PATTERN_DESCRIPTION)}")
+    z, z_level = julia_set(w=s, h=s, c=c, re_min=-x, re_max=x, im_min=-x, im_max=x)
+    max_norm = np.max(np.abs(z))
+    if max_norm:
+        z /= max_norm
+    z_abs = np.abs(z)
+    level = _normalize(z_level.astype(float))
+    weighted = _normalize(0.5 / (w + 1.0) * (level + w * z_abs))
+    pictures = {"a": np.real(z), "b": z_abs, "c": np.imag(z), "d": level, "e": weighted}
+    return np.concatenate([pictures[p] for p in pattern], axis=1)
 
 
-def create_one_julias_set_to_expand(kwargs):
-    create_one_julias_set(**kwargs)
+def create_one_julias_set(
+    c: complex = complex(0.0, 0.65),
+    colormap: str = "magma",
+    outputname: str | Path | None = None,
+    s: int = 401,
+    x: float = 2.0,
+    w: float = 0.75,
+    pattern: str = DEFAULT_PATTERN,
+) -> None:
+    data = compute_pattern(c=c, s=s, x=x, w=w, pattern=pattern)
+    make_image(data, outputname=outputname, xmax=len(pattern), colormap=colormap, dpi=s)
 
 
-def create_several_julias_set(n, cn, **kwargs):
-    parallel = kwargs.get('parallel', False)
-    colormap = kwargs.get('colormap', 'magma')
-    s = kwargs.get('s', 401)
-    x = kwargs.get('x', 2.0)
-    pattern = kwargs.get('pattern', 'abcde')
-    cn = np.linspace(cn[0], cn[1], n)
-    outputnames = get_filenames(colormap, cn)
+def _create_from_pair(pair: tuple[complex, str], **kwargs: object) -> None:
+    c, outputname = pair
+    create_one_julias_set(c=c, outputname=outputname, **kwargs)  # type: ignore[arg-type]
+
+
+def create_several_julias_set(
+    n: int,
+    cn: Sequence[complex],
+    colormap: str = "magma",
+    s: int = 401,
+    x: float = 2.0,
+    pattern: str = DEFAULT_PATTERN,
+    parallel: bool = False,
+) -> list[str]:
+    """Create ``n`` images for ``c`` linearly spaced between ``cn[0]`` and ``cn[1]``."""
+    cs = [complex(c) for c in np.linspace(cn[0], cn[1], n)]
+    outputnames = get_filenames(colormap, cs)
+    job = partial(_create_from_pair, colormap=colormap, s=s, x=x, pattern=pattern)
+    pairs = list(zip(cs, outputnames, strict=True))
     if parallel:
-        from multiprocessing import cpu_count
-        from multiprocessing import Pool
-        ncores = max(1, cpu_count() - 1)
-        listOfInputs = [{'c':complex(c), 's':s, 'x':x, 'pattern':pattern, 'colormap':colormap, 'outputname':outputname} for c, outputname in zip(cn, outputnames)]
-        p = Pool(ncores)
-        p.map(create_one_julias_set_to_expand, listOfInputs)
+        with ProcessPoolExecutor(max_workers=max(1, (cpu_count() or 1) - 1)) as pool:
+            list(pool.map(job, pairs))
     else:
-        for c, outputname in zip(cn, outputnames):
-            create_one_julias_set(c, outputname=outputname, **kwargs)
+        for pair in pairs:
+            job(pair)
+    return outputnames
 
 
-def create_animated_gif(filename='juliaset.gif', **kwargs):
-    import subprocess
-    pngs = kwargs.get('pngs', None)
-    continuous = kwargs.get('continuous', False)
-    if pngs is None:
-        from glob import glob
-        pngs = glob('*.png')
+def _require(*candidates: str) -> str:
+    for exe in candidates:
+        if path := shutil.which(exe):
+            return path
+    raise FileNotFoundError(f"None of {', '.join(candidates)} found on PATH")
+
+
+def _frames(pngs: Sequence[str] | None, continuous: bool) -> list[str]:
+    frames = list(pngs) if pngs is not None else sorted(str(p) for p in Path().glob("*.png"))
     if continuous:
-        pngs += pngs[-2:0:-1]
-    cmd = 'convert -antialias -density 100 -delay 120 '
-    cmd += ' '.join(pngs)
-    cmd += ' ' + filename
-    subprocess.check_output(cmd.split(' '))
+        frames += frames[-2:0:-1]
+    return frames
 
 
-def create_animated_mp4(filename='juliaset.mp4', **kwargs):
-    import subprocess
-    import os
-    pngs = kwargs.get('pngs', None)
-    framerate = kwargs.get('framerate', 12)
-    continuous = kwargs.get('continuous', False)
-    if pngs is None:
-        from glob import glob
-        pngs = glob('*.png')
-    if continuous:
-        pngs += pngs[-2:0:-1]
-    infile = open('tmp.txt', 'w')
-    for png in pngs:
-        infile.write('file ' + png + '\n')
-        infile.write('duration ' + str(1.0 / framerate) + '\n')
-    infile.write('file ' + pngs[-1] + '\n')
-    infile.close()
-    cmd = 'ffmpeg -f concat -i tmp.txt ' + filename
-    subprocess.check_output(cmd.split(' '), cwd=os.getcwd())
-    os.remove('tmp.txt')
+def create_animated_gif(
+    filename: str = "juliaset.gif",
+    pngs: Sequence[str] | None = None,
+    continuous: bool = False,
+) -> None:
+    """Assemble PNG files into an animated GIF with ImageMagick."""
+    exe = _require("magick", "convert")
+    frames = _frames(pngs, continuous)
+    subprocess.run([exe, "-antialias", "-density", "100", "-delay", "120", *frames, filename], check=True)
 
 
-def get_description():
-    from textwrap import dedent
-    description = """
-        Generate a julias set fractal curve
+def create_animated_mp4(
+    filename: str = "juliaset.mp4",
+    pngs: Sequence[str] | None = None,
+    framerate: int = 12,
+    continuous: bool = False,
+) -> None:
+    """Assemble PNG files into an MP4 video with ffmpeg."""
+    exe = _require("ffmpeg")
+    frames = [Path(p).resolve() for p in _frames(pngs, continuous)]
+    with tempfile.TemporaryDirectory() as tmp:
+        listing = Path(tmp) / "frames.txt"
+        lines = [f"file '{p}'\nduration {1.0 / framerate}\n" for p in frames]
+        lines.append(f"file '{frames[-1]}'\n")
+        listing.write_text("".join(lines))
+        subprocess.run(
+            [
+                *(exe, "-y", "-f", "concat", "-safe", "0", "-i", str(listing)),
+                # yuv420p (widely playable) needs even dimensions
+                *("-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p", filename),
+            ],
+            check=True,
+        )
+
+
+def get_description() -> str:
+    return "Generate a julias set fractal curve"
+
+
+def get_epilog() -> str:
+    patterns = "\n".join(f"    {k} : {v}" for k, v in PATTERN_DESCRIPTION.items())
+    epilog = dedent(
         """
-    return dedent(description)
-
-
-def get_epilog():
-    from textwrap import dedent
-    epilog = """
         # Display help
         python JuliaSet.py --help
 
@@ -207,56 +263,86 @@ def get_epilog():
         # Create an animation with 50 frames that covers from 0.285+0.01j to 0.285+0.02j
         python JuliaSet.py -s 501 -x 1.25 -k 0.285+0.01j 0.285+0.02j -n 50 -o animation.mp4
 
-        # Same as previous but with fully developped argument and parallel execution
-        python JuliaSet.py --size 501 -x 1.25 -k 0.285+0.01j 0.285+0.02j -number 50 --parallel
+        # Same as previous but with fully developed arguments and parallel execution
+        python JuliaSet.py --size 501 -x 1.25 -k 0.285+0.01j 0.285+0.02j --number 50 --parallel
 
-        # Pattern describes the output displayed. Possible letter are:
-        a : Real part of Z
-        b : Norm of Z
-        c : Imaginary part of Z
-        d : Convergence level
-        e : Ponderation between norm and convergence level
-
-        # Available colormaps are
-        {0}
-        """.format(', '.join(list_of_colormaps()))
-    return dedent(epilog)
+        # Pattern describes the output displayed. Possible letters are:
+        """
+    )
+    return f"{epilog}{patterns}\n\n# Available colormaps are\n{', '.join(list_of_colormaps())}\n"
 
 
-def main():
-    import argparse
-    import os
-    class CustomFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
-        pass
-    parser = argparse.ArgumentParser(description=get_description(),
-                                     epilog=get_epilog(),
-                                     formatter_class=CustomFormatter)
+class _Formatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
+    pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=get_description(), epilog=get_epilog(), formatter_class=_Formatter)
     pa = parser.add_argument
-    pa('-k', type=complex, default=[complex(0.285, 0.01)], nargs='*', help='complex number used to create Julia set. Two numbers have to be given for animation. Default is 0.285+0.01j.')
-    pa('-s', '--size', type=int, help='size of the generated image.', default=401)
-    pa('-x', type=float, default=2.0, help='domain size of the fractal. Default is 2.0, meaning a -2 x +2, -2 x +2 square will be created.')
-    pa('-c', '--colormap', type=str, help='name of the matplotlib colormap to use. Using "all" creates images for all colormaps', default='autumn')
-    pa('--pattern', type=str, help='pattern use to control output. A letter corresponds to a picture, several letters can be given. Description is given below.', default='abcde')
-    pa('-o', '--output', default=None, help='name of the generated file. If not provided, result will display on screen.')
-    pa('-n', '--number', type=int, help='number of pictures to generate between two complex numbers. Default is 2.', default=2)
-    pa('-p', '--parallel', action='store_true', help='boolean used to create images in a parallel way. It used the (n-1) cores. Default is False.')
-    args = parser.parse_args()
-    output = args.output
-    if len(args.k) == 1:
-        create_one_julias_set(c=args.k[0], colormap=args.colormap, outputname=output, s=args.size, x=args.x, pattern=args.pattern)
-    else:
-        create_several_julias_set(n=args.number, cn=args.k, colormap=args.colormap,
-              s=args.size, x=args.x, pattern=args.pattern, parallel=args.parallel)
-        if args.output is None:
-            args.output = 'juliaset.mp4'
-        outputnames = get_filenames(cn=np.linspace(args.k[0], args.k[1], args.number),
-                                    colormap=args.colormap)
-        if args.output.lower().endswith('gif'):
-            create_animated_gif(filename=args.output, pngs=outputnames, continuous=True)
-        elif args.output.lower().endswith('mp4'):
-            create_animated_mp4(filename=args.output, pngs=outputnames, continuous=True)
-        else:
-            raise Exception('Invalid extension, one expects gif or mp4')
+    pa(
+        "-k",
+        type=complex,
+        default=[DEFAULT_C],
+        nargs="+",
+        help="complex number used to create Julia set. Two numbers have to be given for animation.",
+    )
+    pa("-s", "--size", type=int, default=401, help="size of the generated image.")
+    pa(
+        "-x",
+        type=float,
+        default=2.0,
+        help="domain size of the fractal. 2.0 means a [-2, +2] x [-2, +2] square will be created.",
+    )
+    pa(
+        "-c",
+        "--colormap",
+        default=DEFAULT_COLORMAP,
+        help='name of the matplotlib colormap to use. Using "all" creates images for all colormaps.',
+    )
+    pa(
+        "--pattern",
+        default=DEFAULT_PATTERN,
+        help="pattern used to control output. A letter corresponds to a picture, "
+        "several letters can be given. Description is given below.",
+    )
+    pa(
+        "-o",
+        "--output",
+        default=None,
+        help="name of the generated file. If not provided, result will display on screen.",
+    )
+    pa("-n", "--number", type=int, default=2, help="number of pictures to generate between two complex numbers.")
+    pa("-p", "--parallel", action="store_true", help="create images in parallel, using (n-1) cores.")
+    return parser
 
-if __name__ == '__main__':
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if len(args.k) == 1:
+        create_one_julias_set(
+            c=args.k[0], colormap=args.colormap, outputname=args.output, s=args.size, x=args.x, pattern=args.pattern
+        )
+        return
+    if len(args.k) != 2:
+        parser.error("-k expects one number (image) or two numbers (animation)")
+    output = args.output or "juliaset.mp4"
+    if not output.lower().endswith((".gif", ".mp4")):
+        parser.error("Invalid extension, one expects gif or mp4")
+    outputnames = create_several_julias_set(
+        n=args.number,
+        cn=args.k,
+        colormap=args.colormap,
+        s=args.size,
+        x=args.x,
+        pattern=args.pattern,
+        parallel=args.parallel,
+    )
+    if output.lower().endswith(".gif"):
+        create_animated_gif(filename=output, pngs=outputnames, continuous=True)
+    else:
+        create_animated_mp4(filename=output, pngs=outputnames, continuous=True)
+
+
+if __name__ == "__main__":
     main()
